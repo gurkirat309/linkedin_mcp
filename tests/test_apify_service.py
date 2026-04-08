@@ -1,0 +1,98 @@
+"""
+Unit tests for the Apify service.
+
+Uses ``respx`` (httpx mock) to simulate the Apify REST API without making
+real network calls.
+"""
+from __future__ import annotations
+
+import pytest
+import respx
+from httpx import Response
+
+from app.models.schemas import RawLead
+from app.services.apify_service import fetch_leads
+from app.utils.config import settings
+
+# Ensure credentials are set for testing
+settings.APIFY_TOKEN = "test-token"
+settings.APIFY_ACTOR_ID = "harvestapi~linkedin-profile-search"
+
+
+MOCK_RUN_RESPONSE = {
+    "data": {
+        "id": "run-123",
+        "status": "READY",
+    }
+}
+
+MOCK_STATUS_SUCCEEDED = {
+    "data": {
+        "id": "run-123",
+        "status": "SUCCEEDED",
+    }
+}
+
+MOCK_DATASET_ITEMS = [
+    {
+        "firstName": "Jane",
+        "lastName": "Doe",
+        "currentPositions": [
+            {"title": "Product Manager", "companyName": "Acme Corp"}
+        ],
+        "linkedinUrl": "https://linkedin.com/in/janedoe",
+    },
+    {
+        "firstName": "John",
+        "lastName": "Smith",
+        "currentPositions": [
+            {"title": "CTO", "companyName": "TechCo"}
+        ],
+        "linkedinUrl": "https://linkedin.com/in/johnsmith",
+    },
+]
+
+
+@pytest.mark.asyncio
+async def test_fetch_leads_happy_path():
+    """Apify run succeeds and returns normalised leads."""
+    with respx.mock(assert_all_called=False) as mock:
+        # Start run
+        mock.post(url__regex=r".*/acts/.*/runs.*").respond(
+            200, json=MOCK_RUN_RESPONSE
+        )
+        # Poll status
+        mock.get(url__regex=r".*/actor-runs/run-123\?.*").respond(
+            200, json=MOCK_STATUS_SUCCEEDED
+        )
+        # Fetch dataset
+        mock.get(url__regex=r".*/actor-runs/run-123/dataset/items.*").respond(
+            200, json=MOCK_DATASET_ITEMS
+        )
+
+        leads = await fetch_leads("product manager", limit=10)
+
+    assert len(leads) == 2
+    assert isinstance(leads[0], RawLead)
+    assert leads[0].name == "Jane Doe"
+    assert leads[0].company == "Acme Corp"
+    assert leads[1].title == "CTO"
+    assert leads[1].linkedin_url == "https://linkedin.com/in/johnsmith"
+
+
+@pytest.mark.asyncio
+async def test_fetch_leads_actor_fails():
+    """Apify run ends with FAILED status — should raise ApifyError."""
+    from app.services.apify_service import ApifyError
+
+    failed_status = {"data": {"id": "run-456", "status": "FAILED"}}
+    start_resp = {"data": {"id": "run-456", "status": "READY"}}
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(url__regex=r".*/acts/.*/runs.*").respond(200, json=start_resp)
+        mock.get(url__regex=r".*/actor-runs/run-456\?.*").respond(
+            200, json=failed_status
+        )
+
+        with pytest.raises(ApifyError, match="FAILED"):
+            await fetch_leads("test query", limit=5)
