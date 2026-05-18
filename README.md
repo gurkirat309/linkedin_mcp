@@ -149,7 +149,7 @@ uv run pytest tests/ -v
 docker build -t linkedin-mcp-tool .
 ```
 
-### Run
+## RUN
 
 ```bash
 docker run -p 8000:8000 \
