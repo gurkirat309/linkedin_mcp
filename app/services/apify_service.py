@@ -169,10 +169,14 @@ def _normalise_item(item: dict[str, Any]) -> RawLead:
 
     Different actors use different field names — we try common variants.
     """
-    # Correctly combine first and last name
-    first = item.get("firstName", "").strip()
-    last = item.get("lastName", "").strip()
-    name = f"{first} {last}".strip()
+    # Actors send null, not just a missing key, for fields they could not scrape
+    first = (item.get("firstName") or "").strip()
+    last = (item.get("lastName") or "").strip()
+    name = (
+        f"{first} {last}".strip()
+        or (item.get("fullName") or "").strip()
+        or (item.get("name") or "").strip()
+    )
 
     # Title and Company from currentPositions list
     title = ""

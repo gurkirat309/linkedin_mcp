@@ -189,3 +189,16 @@ async def test_gives_up_after_max_retries():
             await fetch_leads("query")
 
     assert poll.call_count == 3
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        ({"firstName": "Jane", "lastName": None}, "Jane"),
+        ({"firstName": None, "lastName": None, "fullName": "Jane Doe"}, "Jane Doe"),
+        ({"name": " Jane Doe "}, "Jane Doe"),
+        ({}, ""),
+    ],
+)
+def test_normalise_item_handles_null_and_alternative_names(item, expected):
+    assert apify_service._normalise_item(item).name == expected
