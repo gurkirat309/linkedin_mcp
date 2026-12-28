@@ -1,5 +1,5 @@
 """
-MCP-compatible tool route and the data pipeline orchestrator.
+HTTP routes for the lead search. The MCP server itself is ``mcp_server.py``.
 
 Exposes:
   POST /search   — run the full pipeline (Apify → Apollo → enriched leads)
@@ -11,14 +11,9 @@ import logging
 
 from fastapi import APIRouter, HTTPException
 
-from app.models.schemas import (
-    EnrichedLead,
-    HealthResponse,
-    SearchRequest,
-    SearchResponse,
-)
-from app.services.apify_service import ApifyError, fetch_leads
-from app.services.apollo_service import enrich_leads
+from app.models.schemas import HealthResponse, SearchRequest, SearchResponse
+from app.services.apify_service import ApifyError
+from app.services.pipeline import search_and_enrich
 from app.utils.config import settings
 
 logger = logging.getLogger(__name__)
@@ -68,20 +63,12 @@ async def search_leads(request: SearchRequest) -> SearchResponse:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     try:
-        raw_leads = await fetch_leads(query=request.query, limit=request.limit)
+        return await search_and_enrich(request)
     except ApifyError as exc:
         logger.error("Apify pipeline failed: %s", exc)
         raise HTTPException(
             status_code=502, detail=f"Apify error: {exc}"
         ) from exc
-
-    enriched: list[EnrichedLead] = await enrich_leads(raw_leads)
-
-    return SearchResponse(
-        query=request.query,
-        total=len(enriched),
-        leads=enriched,
-    )
 
 
 @router.get("/health", response_model=HealthResponse)
