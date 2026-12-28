@@ -62,7 +62,7 @@ async def test_fetch_leads_happy_path():
             200, json=MOCK_RUN_RESPONSE
         )
         # Poll status
-        mock.get(url__regex=r".*/actor-runs/run-123\?.*").respond(
+        mock.get(url__regex=r".*/actor-runs/run-123$").respond(
             200, json=MOCK_STATUS_SUCCEEDED
         )
         # Fetch dataset
@@ -90,9 +90,31 @@ async def test_fetch_leads_actor_fails():
 
     with respx.mock(assert_all_called=False) as mock:
         mock.post(url__regex=r".*/acts/.*/runs.*").respond(200, json=start_resp)
-        mock.get(url__regex=r".*/actor-runs/run-456\?.*").respond(
+        mock.get(url__regex=r".*/actor-runs/run-456$").respond(
             200, json=failed_status
         )
 
         with pytest.raises(ApifyError, match="FAILED"):
             await fetch_leads("test query", limit=5)
+
+
+@pytest.mark.asyncio
+async def test_token_is_sent_as_header_and_never_logged(caplog):
+    """The token must not appear in request URLs, which httpx logs at INFO."""
+    with caplog.at_level("INFO"), respx.mock() as mock:
+        mock.post(url__regex=r".*/acts/.*/runs$").respond(200, json=MOCK_RUN_RESPONSE)
+        mock.get(url__regex=r".*/actor-runs/run-123$").respond(
+            200, json=MOCK_STATUS_SUCCEEDED
+        )
+        mock.get(url__regex=r".*/run-123/dataset/items$").respond(200, json=[])
+
+        await fetch_leads("query", limit=1)
+
+        requests = [call.request for call in mock.calls]
+
+    assert len(requests) == 3
+    for request in requests:
+        assert request.headers["Authorization"] == "Bearer test-token"
+        assert "test-token" not in str(request.url)
+    assert "HTTP Request" in caplog.text  # httpx really did log the URLs
+    assert "test-token" not in caplog.text

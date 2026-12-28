@@ -24,16 +24,23 @@ class ApifyError(Exception):
     """Raised when an Apify run fails or times out."""
 
 
+def _auth_headers() -> dict[str, str]:
+    """
+    Authenticate with a header rather than a ``?token=`` query parameter.
+
+    httpx logs every request URL at INFO and includes it in exception messages,
+    so a token in the URL ends up in the application logs.
+    """
+    return {"Authorization": f"Bearer {settings.APIFY_TOKEN}"}
+
+
 async def _start_actor_run(
     client: httpx.AsyncClient,
     query: str,
     limit: int,
 ) -> str:
     """Start an Apify actor run and return the run ID."""
-    url = (
-        f"{APIFY_API_BASE}/acts/{settings.APIFY_ACTOR_ID}/runs"
-        f"?token={settings.APIFY_TOKEN}"
-    )
+    url = f"{APIFY_API_BASE}/acts/{settings.APIFY_ACTOR_ID}/runs"
     payload: dict[str, Any] = {
         "searchQuery": query,
         "maxItems": limit,
@@ -42,7 +49,7 @@ async def _start_actor_run(
     response = await client.post(
         url,
         json=payload,
-        headers={"Content-Type": "application/json"},
+        headers=_auth_headers(),
         timeout=settings.APOLLO_TIMEOUT,
     )
     response.raise_for_status()
@@ -57,10 +64,10 @@ async def _poll_run(
     run_id: str,
 ) -> None:
     """Poll until the run reaches a terminal state or the timeout expires."""
-    url = f"{APIFY_API_BASE}/actor-runs/{run_id}?token={settings.APIFY_TOKEN}"
+    url = f"{APIFY_API_BASE}/actor-runs/{run_id}"
     elapsed = 0
     while elapsed < settings.APIFY_TIMEOUT:
-        resp = await client.get(url, timeout=30)
+        resp = await client.get(url, headers=_auth_headers(), timeout=30)
         resp.raise_for_status()
         status = resp.json()["data"]["status"]
         if status == "SUCCEEDED":
@@ -79,11 +86,8 @@ async def _fetch_dataset(
     run_id: str,
 ) -> list[dict[str, Any]]:
     """Download the dataset items from a completed run."""
-    url = (
-        f"{APIFY_API_BASE}/actor-runs/{run_id}/dataset/items"
-        f"?token={settings.APIFY_TOKEN}"
-    )
-    resp = await client.get(url, timeout=60)
+    url = f"{APIFY_API_BASE}/actor-runs/{run_id}/dataset/items"
+    resp = await client.get(url, headers=_auth_headers(), timeout=60)
     resp.raise_for_status()
     items: list[dict[str, Any]] = resp.json()
     logger.info("Fetched %d items from Apify dataset.", len(items))
