@@ -19,6 +19,12 @@ settings.APIFY_TOKEN = "test-token"
 settings.APIFY_ACTOR_ID = "harvestapi~linkedin-profile-search"
 
 
+MOCK_RUN_RESPONSE = {
+    "data": {
+        "id": "run-123",
+        "status": "READY",
+    }
+}
 
 MOCK_STATUS_SUCCEEDED = {
     "data": {
