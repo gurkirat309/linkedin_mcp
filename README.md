@@ -23,15 +23,18 @@ linkedin-mcp-tool/
 │   │   └── mcp_tool.py         # FastAPI endpoints + MCP tool schema
 │   ├── services/
 │   │   ├── apify_service.py    # Apify HTTP client (retries, polling)
-│   │   └── apollo_service.py   # Apollo enrichment (batched async)
+│   │   ├── apollo_service.py   # Apollo enrichment (batched async)
+│   │   └── pipeline.py         # Search + enrich, shared by the API and MCP server
 │   ├── models/
 │   │   └── schemas.py          # Pydantic schemas for I/O validation
 │   └── utils/
 │       └── config.py           # Env var parsing and config
 ├── tests/
 │   ├── test_apify_service.py   # Mocked Apify tests
-│   └── test_apollo_service.py  # Mocked Apollo tests
+│   ├── test_apollo_service.py  # Mocked Apollo tests
+│   └── test_mcp_server.py      # MCP tool, through an in-process client
 ├── main.py                     # FastAPI application entry-point
+├── mcp_server.py               # MCP server entry-point (stdio)
 ├── .env                        # API keys (not committed)
 ├── Dockerfile                  # Container definition
 └── pyproject.toml              # Project metadata & dependencies
@@ -77,6 +80,28 @@ uv run uvicorn main:app --reload --port 8000
 ```
 
 The API will be available at `http://localhost:8000`.
+
+## Use It from an MCP Client
+
+`mcp_server.py` serves the search as an MCP tool over stdio. For Claude Desktop,
+add this to `claude_desktop_config.json`, using the absolute path to your clone:
+
+```json
+{
+  "mcpServers": {
+    "linkedin-leads": {
+      "command": "uv",
+      "args": ["--directory", "/absolute/path/to/linkedin_mcp", "run", "python", "mcp_server.py"],
+      "env": {
+        "APIFY_TOKEN": "your_apify_token_here",
+        "APOLLO_API_KEY": "your_apollo_key_here"
+      }
+    }
+  }
+}
+```
+
+Each call spends Apify and Apollo credits.
 
 ## API Endpoints
 
