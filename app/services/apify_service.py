@@ -20,8 +20,72 @@ logger = logging.getLogger(__name__)
 APIFY_API_BASE = "https://api.apify.com/v2"
 
 
+MAX_RETRIES = 3
+
+# Statuses worth retrying for a read, which is always safe to repeat.
+_RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+
+# Starting a run costs money, so only retry when Apify cannot have started one:
+# the request was rate limited, or the connection was never established. After a
+# read timeout or a 5xx the run may already exist, and retrying would pay twice.
+_RETRYABLE_START_STATUS = frozenset({429})
+_RETRYABLE_START_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
 class ApifyError(Exception):
     """Raised when an Apify run fails or times out."""
+
+
+async def _request(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    action: str,
+    retry_status: frozenset[int] = _RETRYABLE_STATUS,
+    retry_errors: tuple[type[httpx.RequestError], ...] = (httpx.RequestError,),
+    **kwargs: Any,
+) -> httpx.Response:
+    """
+    Send one request, retrying only failures that are safe to repeat.
+
+    Every other failure is raised straight away as an ApifyError, so a bad token
+    is reported immediately instead of after three attempts.
+    """
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            response = await client.request(
+                method, url, headers=_auth_headers(), **kwargs
+            )
+        except httpx.RequestError as exc:
+            cause: Exception | None = exc
+            reason = type(exc).__name__
+            retryable = isinstance(exc, retry_errors)
+        else:
+            if response.is_success:
+                return response
+            cause = None
+            reason = f"HTTP {response.status_code}"
+            retryable = response.status_code in retry_status
+
+        if not retryable:
+            raise ApifyError(f"Could not {action}: {reason}") from cause
+        if attempt == MAX_RETRIES:
+            raise ApifyError(
+                f"Could not {action} after {MAX_RETRIES} attempts: {reason}"
+            ) from cause
+
+        wait = 2**attempt
+        logger.warning(
+            "Could not %s (%s), attempt %d/%d. Retrying in %ds...",
+            action,
+            reason,
+            attempt,
+            MAX_RETRIES,
+            wait,
+        )
+        await asyncio.sleep(wait)
+    raise AssertionError("unreachable")
 
 
 def _auth_headers() -> dict[str, str]:
@@ -46,13 +110,16 @@ async def _start_actor_run(
         "maxItems": limit,
         "profileScraperMode": "Short",
     }
-    response = await client.post(
+    response = await _request(
+        client,
+        "POST",
         url,
+        action="start the Apify run",
+        retry_status=_RETRYABLE_START_STATUS,
+        retry_errors=_RETRYABLE_START_ERRORS,
         json=payload,
-        headers=_auth_headers(),
-        timeout=settings.APOLLO_TIMEOUT,
+        timeout=30,
     )
-    response.raise_for_status()
     data = response.json()
     run_id: str = data["data"]["id"]
     logger.info("Apify run started: %s", run_id)
@@ -67,8 +134,9 @@ async def _poll_run(
     url = f"{APIFY_API_BASE}/actor-runs/{run_id}"
     elapsed = 0
     while elapsed < settings.APIFY_TIMEOUT:
-        resp = await client.get(url, headers=_auth_headers(), timeout=30)
-        resp.raise_for_status()
+        resp = await _request(
+            client, "GET", url, action="check the Apify run", timeout=30
+        )
         status = resp.json()["data"]["status"]
         if status == "SUCCEEDED":
             logger.info("Apify run %s succeeded.", run_id)
@@ -87,8 +155,9 @@ async def _fetch_dataset(
 ) -> list[dict[str, Any]]:
     """Download the dataset items from a completed run."""
     url = f"{APIFY_API_BASE}/actor-runs/{run_id}/dataset/items"
-    resp = await client.get(url, headers=_auth_headers(), timeout=60)
-    resp.raise_for_status()
+    resp = await _request(
+        client, "GET", url, action="download the Apify results", timeout=60
+    )
     items: list[dict[str, Any]] = resp.json()
     logger.info("Fetched %d items from Apify dataset.", len(items))
     return items
@@ -134,32 +203,16 @@ def _normalise_item(item: dict[str, Any]) -> RawLead:
 
 
 # ── public API ────────────────────────────────────────────────────────────
-MAX_RETRIES = 3
-
 
 async def fetch_leads(query: str, limit: int = 10) -> list[RawLead]:
     """
     Run the Apify LinkedIn search actor and return normalised leads.
 
-    Includes a simple retry wrapper for transient HTTP errors.
+    Transient failures are retried per request, so a dropped status check
+    resumes the run already in progress rather than starting another.
     """
-    last_exc: Exception | None = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            async with httpx.AsyncClient() as client:
-                run_id = await _start_actor_run(client, query, limit)
-                await _poll_run(client, run_id)
-                raw_items = await _fetch_dataset(client, run_id)
-                return [_normalise_item(item) for item in raw_items[:limit]]
-        except (httpx.HTTPStatusError, httpx.RequestError) as exc:
-            last_exc = exc
-            wait = 2**attempt
-            logger.warning(
-                "Apify attempt %d/%d failed (%s). Retrying in %ds...",
-                attempt,
-                MAX_RETRIES,
-                exc,
-                wait,
-            )
-            await asyncio.sleep(wait)
-    raise ApifyError(f"Apify failed after {MAX_RETRIES} retries") from last_exc
+    async with httpx.AsyncClient() as client:
+        run_id = await _start_actor_run(client, query, limit)
+        await _poll_run(client, run_id)
+        raw_items = await _fetch_dataset(client, run_id)
+    return [_normalise_item(item) for item in raw_items[:limit]]

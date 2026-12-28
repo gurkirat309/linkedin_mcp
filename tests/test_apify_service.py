@@ -6,17 +6,29 @@ real network calls.
 """
 from __future__ import annotations
 
+import httpx
 import pytest
 import respx
 from httpx import Response
 
 from app.models.schemas import RawLead
-from app.services.apify_service import fetch_leads
+from app.services import apify_service
+from app.services.apify_service import ApifyError, fetch_leads
 from app.utils.config import settings
 
 # Ensure credentials are set for testing
 settings.APIFY_TOKEN = "test-token"
 settings.APIFY_ACTOR_ID = "harvestapi~linkedin-profile-search"
+
+
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch):
+    """Skip the real sleeps between retries and polls."""
+
+    async def instant(_seconds):
+        return None
+
+    monkeypatch.setattr(apify_service.asyncio, "sleep", instant)
 
 
 MOCK_RUN_RESPONSE = {
@@ -83,8 +95,6 @@ async def test_fetch_leads_happy_path():
 @pytest.mark.asyncio
 async def test_fetch_leads_actor_fails():
     """Apify run ends with FAILED status — should raise ApifyError."""
-    from app.services.apify_service import ApifyError
-
     failed_status = {"data": {"id": "run-456", "status": "FAILED"}}
     start_resp = {"data": {"id": "run-456", "status": "READY"}}
 
@@ -118,3 +128,64 @@ async def test_token_is_sent_as_header_and_never_logged(caplog):
         assert "test-token" not in str(request.url)
     assert "HTTP Request" in caplog.text  # httpx really did log the URLs
     assert "test-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_failed_status_check_resumes_the_same_run():
+    """A dropped poll must not start, and pay for, a second actor run."""
+    with respx.mock() as mock:
+        start = mock.post(url__regex=r".*/runs$").respond(200, json=MOCK_RUN_RESPONSE)
+        poll = mock.get(url__regex=r".*/actor-runs/run-123$").mock(
+            side_effect=[
+                httpx.ReadTimeout("slow"),
+                Response(503),
+                Response(200, json=MOCK_STATUS_SUCCEEDED),
+            ]
+        )
+        mock.get(url__regex=r".*/dataset/items$").respond(200, json=MOCK_DATASET_ITEMS)
+
+        leads = await fetch_leads("query")
+
+    assert len(leads) == 2
+    assert start.call_count == 1
+    assert poll.call_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [Response(401), Response(500), httpx.ReadTimeout("slow")]
+)
+async def test_run_start_is_not_retried_when_a_run_may_exist(failure):
+    with respx.mock() as mock:
+        start = mock.post(url__regex=r".*/runs$").mock(side_effect=[failure])
+        with pytest.raises(ApifyError, match="start the Apify run"):
+            await fetch_leads("query")
+
+    assert start.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [Response(429), httpx.ConnectError("refused")])
+async def test_run_start_is_retried_when_no_run_was_created(failure):
+    with respx.mock() as mock:
+        start = mock.post(url__regex=r".*/runs$").mock(
+            side_effect=[failure, Response(200, json=MOCK_RUN_RESPONSE)]
+        )
+        mock.get(url__regex=r".*/actor-runs/run-123$").respond(
+            200, json=MOCK_STATUS_SUCCEEDED
+        )
+        mock.get(url__regex=r".*/dataset/items$").respond(200, json=[])
+        assert await fetch_leads("query") == []
+
+    assert start.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_gives_up_after_max_retries():
+    with respx.mock() as mock:
+        mock.post(url__regex=r".*/runs$").respond(200, json=MOCK_RUN_RESPONSE)
+        poll = mock.get(url__regex=r".*/actor-runs/run-123$").respond(503)
+        with pytest.raises(ApifyError, match="after 3 attempts: HTTP 503"):
+            await fetch_leads("query")
+
+    assert poll.call_count == 3
